@@ -1,23 +1,22 @@
-import mongoose, { Schema, Document, Model } from 'mongoose';
+import { Schema, Document, Model, Connection } from 'mongoose';
 
 export interface IWallet extends Document {
   tenantId: string;
   balance: number;
   allocatedQuota: number;
   totalExpenditure: number;
-  currency: string;
   version: number;
-  updatedAt: Date;
   createdAt: Date;
+  updatedAt: Date;
 }
 
-const WalletSchema: Schema<IWallet> = new Schema(
+const WalletSchema = new Schema<IWallet>(
   {
     tenantId: {
       type: String,
       required: true,
       unique: true,
-      index: true,
+      trim: true,
     },
     balance: {
       type: Number,
@@ -29,16 +28,13 @@ const WalletSchema: Schema<IWallet> = new Schema(
       type: Number,
       required: true,
       default: 5000.0,
+      min: 0,
     },
     totalExpenditure: {
       type: Number,
       required: true,
       default: 0.0,
-    },
-    currency: {
-      type: String,
-      required: true,
-      default: 'USD',
+      min: 0,
     },
     version: {
       type: Number,
@@ -48,10 +44,10 @@ const WalletSchema: Schema<IWallet> = new Schema(
   },
   {
     timestamps: true,
-  }
+  },
 );
 
-export function getWalletModel(conn: mongoose.Connection): Model<IWallet> {
+export function getWalletModel(conn: Connection): Model<IWallet> {
   if (conn.models['Wallet']) {
     return conn.models['Wallet'] as Model<IWallet>;
   }
