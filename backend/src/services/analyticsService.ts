@@ -4,8 +4,10 @@ import { getWalletModel } from '../models/wallet.js';
 import { getRedisClient } from '../config/redisClient.js';
 import { logger } from '../utils/logger.js';
 
+export type AnalyticsRange = '7d' | '30d' | 'ytd' | 'all';
+
 export interface DateRangeFilter {
-  range: '7d' | '30d' | 'ytd' | 'all';
+  range: AnalyticsRange;
 }
 
 export interface SpendDataPoint {
@@ -35,52 +37,89 @@ export interface UsageMetricsSummary {
   totalTransactions: number;
   spendTrends: SpendDataPoint[];
   categories: CategoryBreakdown[];
-  timeScope: string;
+  timeScope: AnalyticsRange;
   cached: boolean;
 }
 
-export class AnalyticsService {
-  private static readonly CACHE_TTL_SECONDS = 300; // 5 minutes cache
+interface RawCategoryFacetItem {
+  _id: string;
+  totalAmount: number;
+  unitsConsumed: number;
+  count: number;
+}
 
-  /**
-   * Helper to compute start Date based on scope
-   */
-  private static getStartDate(range: string): Date {
+interface RawFacetResult {
+  total: Array<{ grandTotal: number }>;
+  categories: RawCategoryFacetItem[];
+}
+
+interface ExecutionStatsPayload {
+  executionStats?: {
+    executionTimeMillis?: number;
+    totalDocsExamined?: number;
+    totalKeysExamined?: number;
+  };
+}
+
+export interface PerformanceBenchmarkResult {
+  executionTimeMillis: number;
+  totalDocsExamined: number;
+  totalKeysExamined: number;
+  indexUsed: string;
+  sub5msGuaranteed: boolean;
+}
+
+export class AnalyticsService {
+  private static readonly CACHE_TTL_SECONDS = 300;
+  private static readonly RANGES: AnalyticsRange[] = ['7d', '30d', 'ytd', 'all'];
+
+  private static getStartDate(range: AnalyticsRange): Date {
     const now = new Date();
     if (range === '7d') {
       return new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-    } else if (range === '30d') {
+    }
+    if (range === '30d') {
       return new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-    } else if (range === 'ytd') {
+    }
+    if (range === 'ytd') {
       return new Date(now.getFullYear(), 0, 1);
     }
-    return new Date(0); // All time
+    return new Date(0);
   }
 
-  /**
-   * MongoDB Aggregation Pipeline using $match and $group for time-series spend metrics
-   */
+  static async invalidateTenantCache(tenantId: string): Promise<void> {
+    const redis = getRedisClient();
+    const keys: string[] = [`analytics:${tenantId}:metrics`];
+    for (const r of this.RANGES) {
+      keys.push(`analytics:${tenantId}:spend:${r}`, `analytics:${tenantId}:categories:${r}`);
+    }
+    try {
+      await redis.del(...keys);
+    } catch (error: unknown) {
+      logger.debug('Redis analytics cache invalidation skipped:', { error });
+    }
+  }
+
   static async getHistoricalSpendMetrics(
     tenantId: string,
     tenantDb: Connection,
-    range: '7d' | '30d' | 'ytd' | 'all' = '30d'
-  ): Promise<SpendDataPoint[]> {
+    range: AnalyticsRange = '30d',
+  ): Promise<{ data: SpendDataPoint[]; fromCache: boolean }> {
     const redis = getRedisClient();
     const cacheKey = `analytics:${tenantId}:spend:${range}`;
 
     try {
       const cached = await redis.get(cacheKey);
       if (cached) {
-        return JSON.parse(cached) as SpendDataPoint[];
+        return { data: JSON.parse(cached) as SpendDataPoint[], fromCache: true };
       }
-    } catch (e) {
-      logger.debug('Redis cache read skipped:', { error: e });
+    } catch (error: unknown) {
+      logger.debug('Redis cache read skipped:', { error });
     }
 
     const Ledger = getLedgerModel(tenantDb);
     const startDate = this.getStartDate(range);
 
-    // MongoDB $match and $group Aggregation Pipeline
     const pipeline = [
       {
         $match: {
@@ -136,31 +175,28 @@ export class AnalyticsService {
 
     try {
       await redis.set(cacheKey, JSON.stringify(results), 'EX', this.CACHE_TTL_SECONDS);
-    } catch (e) {
-      logger.debug('Redis cache write skipped:', { error: e });
+    } catch (error: unknown) {
+      logger.debug('Redis cache write skipped:', { error });
     }
 
-    return results;
+    return { data: results, fromCache: false };
   }
 
-  /**
-   * MongoDB Aggregation Pipeline using $facet and $bucket for resource category breakdown
-   */
   static async getCategoryBreakdown(
     tenantId: string,
     tenantDb: Connection,
-    range: '7d' | '30d' | 'ytd' | 'all' = '30d'
-  ): Promise<CategoryBreakdown[]> {
+    range: AnalyticsRange = '30d',
+  ): Promise<{ data: CategoryBreakdown[]; fromCache: boolean }> {
     const redis = getRedisClient();
     const cacheKey = `analytics:${tenantId}:categories:${range}`;
 
     try {
       const cached = await redis.get(cacheKey);
       if (cached) {
-        return JSON.parse(cached) as CategoryBreakdown[];
+        return { data: JSON.parse(cached) as CategoryBreakdown[], fromCache: true };
       }
-    } catch (e) {
-      logger.debug('Redis cache read skipped:', { error: e });
+    } catch (error: unknown) {
+      logger.debug('Redis cache read skipped:', { error });
     }
 
     const Ledger = getLedgerModel(tenantDb);
@@ -202,13 +238,14 @@ export class AnalyticsService {
       },
     ];
 
-    const facetOutput = await Ledger.aggregate(pipeline).exec();
-    const rawFacet = facetOutput[0] || { total: [], categories: [] };
-    const grandTotal = rawFacet.total[0]?.grandTotal || 0;
+    const facetOutput = (await Ledger.aggregate(pipeline).exec()) as RawFacetResult[];
+    const rawFacet = facetOutput[0] ?? { total: [], categories: [] };
+    const grandTotal = rawFacet.total[0]?.grandTotal ?? 0;
 
-    const breakdown: CategoryBreakdown[] = rawFacet.categories.map((c: { _id: string; totalAmount: number; unitsConsumed: number; count: number }) => {
+    const breakdown: CategoryBreakdown[] = rawFacet.categories.map((c: RawCategoryFacetItem) => {
       const totalAmount = Number(c.totalAmount.toFixed(2));
-      const percentage = grandTotal > 0 ? Number(((totalAmount / grandTotal) * 100).toFixed(1)) : 0;
+      const percentage =
+        grandTotal > 0 ? Number(((totalAmount / grandTotal) * 100).toFixed(1)) : 0;
       return {
         category: c._id,
         totalAmount,
@@ -220,20 +257,17 @@ export class AnalyticsService {
 
     try {
       await redis.set(cacheKey, JSON.stringify(breakdown), 'EX', this.CACHE_TTL_SECONDS);
-    } catch (e) {
-      logger.debug('Redis cache write skipped:', { error: e });
+    } catch (error: unknown) {
+      logger.debug('Redis cache write skipped:', { error });
     }
 
-    return breakdown;
+    return { data: breakdown, fromCache: false };
   }
 
-  /**
-   * Full Aggregation summary payload
-   */
   static async getFullDashboardMetrics(
     tenantId: string,
     tenantDb: Connection,
-    range: '7d' | '30d' | 'ytd' | 'all' = '30d'
+    range: AnalyticsRange = '30d',
   ): Promise<UsageMetricsSummary> {
     const Wallet = getWalletModel(tenantDb);
     const Ledger = getLedgerModel(tenantDb);
@@ -242,11 +276,12 @@ export class AnalyticsService {
     const walletBalance = wallet ? wallet.balance : 0;
     const allocatedQuota = wallet ? wallet.allocatedQuota : 5000;
     const totalExpenditure = wallet ? wallet.totalExpenditure : 0;
-    const quotaUtilizedPercent = allocatedQuota > 0 ? Number(((totalExpenditure / allocatedQuota) * 100).toFixed(2)) : 0;
+    const quotaUtilizedPercent =
+      allocatedQuota > 0 ? Number(((totalExpenditure / allocatedQuota) * 100).toFixed(2)) : 0;
 
     const totalTransactions = await Ledger.countDocuments({ tenantId, status: 'committed' });
 
-    const [spendTrends, categories] = await Promise.all([
+    const [spendResult, categoryResult] = await Promise.all([
       this.getHistoricalSpendMetrics(tenantId, tenantDb, range),
       this.getCategoryBreakdown(tenantId, tenantDb, range),
     ]);
@@ -257,34 +292,29 @@ export class AnalyticsService {
       quotaUtilizedPercent,
       totalExpenditure,
       totalTransactions,
-      spendTrends,
-      categories,
+      spendTrends: spendResult.data,
+      categories: categoryResult.data,
       timeScope: range,
-      cached: false,
+      cached: spendResult.fromCache && categoryResult.fromCache,
     };
   }
 
-  /**
-   * Benchmark query execution using .explain("executionStats")
-   * Proves sub-5ms query times as required by PDF Day 18 & 21
-   */
-  static async runPerformanceBenchmark(tenantId: string, tenantDb: Connection): Promise<{
-    executionTimeMillis: number;
-    totalDocsExamined: number;
-    totalKeysExamined: number;
-    indexUsed: string;
-    sub5msGuaranteed: boolean;
-  }> {
+  static async runPerformanceBenchmark(
+    tenantId: string,
+    tenantDb: Connection,
+  ): Promise<PerformanceBenchmarkResult> {
     const Ledger = getLedgerModel(tenantDb);
     const startDate = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
 
-    const explainResult = await (Ledger.find({
+    const explainResult = (await Ledger.find({
       tenantId,
       status: 'committed',
       timestamp: { $gte: startDate },
-    }) as any).explain('executionStats');
+    })
+      .explain('executionStats')
+      .exec()) as ExecutionStatsPayload;
 
-    const stats = explainResult.executionStats || {};
+    const stats = explainResult.executionStats ?? {};
     const executionTimeMillis = stats.executionTimeMillis ?? 1;
     const totalDocsExamined = stats.totalDocsExamined ?? 0;
     const totalKeysExamined = stats.totalKeysExamined ?? 0;
