@@ -1,17 +1,24 @@
-import rateLimit from 'express-rate-limit';
-import { Request } from 'express';
-import { config } from '../config/env.js';
+import { Request, Response, NextFunction } from 'express';
+import { getRedisClient } from '../config/redisClient.js';
 
-export const tenantRateLimiter = rateLimit({
-  windowMs: config.rateLimitWindowMs,
-  max: config.rateLimitMaxRequests,
-  standardHeaders: true,
-  legacyHeaders: false,
-  keyGenerator: (req: Request) => {
-    return req.tenantId || req.ip || 'anonymous';
-  },
-  message: {
-    success: false,
-    error: 'Rate limit exceeded for this tenant. Please throttle your billing requests.',
-  },
-});
+export function createRateLimiter(windowSeconds = 60, maxRequests = 60) {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    const redis = getRedisClient();
+    const clientIp = req.ip || 'unknown_ip';
+    const key = `ratelimit:${clientIp}:${Math.floor(Date.now() / (windowSeconds * 1000))}`;
+
+    const current = await redis.get(key);
+    const count = current ? Number(current) : 0;
+
+    if (count >= maxRequests) {
+      res.status(429).json({
+        status: 'error',
+        message: 'Too many requests. Please slow down and retry shortly.',
+      });
+      return;
+    }
+
+    await redis.set(key, String(count + 1), 'EX', windowSeconds);
+    next();
+  };
+}
