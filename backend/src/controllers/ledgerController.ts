@@ -1,195 +1,141 @@
-import { Request, Response } from 'express';
-import { v4 as uuidv4 } from 'uuid';
+import { Response, NextFunction } from 'express';
+import { randomUUID } from 'node:crypto';
+import { TenantRequest } from '../middleware/authGateway.js';
 import { LedgerService } from '../services/ledgerService.js';
-import { getLedgerModel } from '../models/ledger.js';
-import { getWalletModel } from '../models/wallet.js';
-import { CryptoService } from '../services/cryptoService.js';
-import { dbPool } from '../config/dbPool.js';
-import { getTenantRegistryModel } from '../models/tenantRegistry.js';
-import { logger } from '../utils/logger.js';
+import { AnalyticsService, AnalyticsRange } from '../services/analyticsService.js';
+import { ServiceCategory, UnitType } from '../models/ledger.js';
 
-export class LedgerController {
-  /**
-   * Processes a real-time cryptographic billing charge with ACID isolation
-   */
-  static async charge(req: Request, res: Response): Promise<void> {
-    const {
-      serviceCategory = 'api_gateway',
-      eventType = 'usage_charge',
-      direction = 'debit',
-      amount = 1.5,
-      unitsConsumed = 10,
-      unitType = 'requests',
-      metadata = {},
-      simulateFailure = false,
-    } = req.body;
-
-    const tenantId = req.tenantId!;
-    const tenantDb = req.tenantDb!;
-    const idempotencyKey = (req.idempotencyKey || req.headers['x-idempotency-key'] as string) || `idemp_${uuidv4()}`;
-    const correlationId = req.correlationId || uuidv4();
-
-    // Check if signature was passed in header, or compute/verify from tenant registry
-    let signature = req.headers['x-signature'] as string | undefined;
-    let signedTimestamp = Number(req.headers['x-signed-timestamp']) || Date.now();
-
-    if (!signature) {
-      // In dashboard simulation mode, retrieve tenant private key to auto-sign payload
-      const masterDb = dbPool.getMasterConnection();
-      const TenantRegistry = getTenantRegistryModel(masterDb);
-      const tenant = await TenantRegistry.findOne({ tenantId }).lean();
-
-      if (tenant && tenant.rsaPrivateKey) {
-        signedTimestamp = Date.now();
-        const canonical = CryptoService.canonicalize({
-          body: req.body,
-          signedTimestamp,
-        });
-        signature = CryptoService.signPayload(canonical, tenant.rsaPrivateKey);
-      } else {
-        signature = 'DEV_MOCK_FALLBACK_SIGNATURE';
-      }
+export const createCharge = async (
+  req: TenantRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    if (!req.tenantId || !req.tenantDb) {
+      res.status(401).json({ status: 'error', message: 'Missing tenant context' });
+      return;
     }
 
-    try {
-      const result = await LedgerService.processTransaction({
-        tenantId,
-        tenantDb,
-        idempotencyKey,
-        serviceCategory,
-        eventType,
-        direction,
-        amount: Number(amount),
-        unitsConsumed: Number(unitsConsumed),
-        unitType,
-        signature,
-        signedTimestamp,
-        correlationId,
-        metadata,
-        simulateFailure: Boolean(simulateFailure),
-      });
+    const body = req.body as {
+      idempotencyKey?: string;
+      serviceCategory?: ServiceCategory;
+      amount?: number;
+      unitsConsumed?: number;
+      unitType?: UnitType;
+      metadata?: Record<string, unknown>;
+      simulateFailure?: boolean;
+    };
 
-      res.status(200).json({
-        success: true,
-        message: result.message,
-        isIdempotentReplay: result.isIdempotentReplay,
-        currentBalance: result.currentBalance,
-        ledgerEntry: result.ledgerEntry,
-        correlationId,
-      });
-    } catch (err: unknown) {
-      const errorObj = err as { statusCode?: number; message?: string };
-      const status = errorObj.statusCode || 500;
-      logger.error('Charge endpoint rejected:', { error: errorObj.message, tenantId, idempotencyKey });
+    const idempotencyKey =
+      req.header('x-idempotency-key') || body.idempotencyKey || `idem_${randomUUID()}`;
 
-      res.status(status).json({
-        success: false,
-        error: errorObj.message || 'Billing transaction failed.',
-        correlationId,
-        rolledBack: true,
-      });
-    }
-  }
-
-  /**
-   * Explicit endpoint for testing mid-flight network crash and ACID rollback
-   */
-  static async simulateRollback(req: Request, res: Response): Promise<void> {
-    req.body.simulateFailure = true;
-    return LedgerController.charge(req, res);
-  }
-
-  /**
-   * Retrieves paginated billing ledger history with filter controls
-   */
-  static async getLedgerEntries(req: Request, res: Response): Promise<void> {
-    const tenantId = req.tenantId!;
-    const tenantDb = req.tenantDb!;
-    const Ledger = getLedgerModel(tenantDb);
-
-    const page = Math.max(1, Number(req.query.page) || 1);
-    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
-    const skip = (page - 1) * limit;
-
-    const query: Record<string, unknown> = { tenantId };
-
-    if (req.query.serviceCategory) {
-      query.serviceCategory = req.query.serviceCategory;
-    }
-    if (req.query.status) {
-      query.status = req.query.status;
-    }
-    if (req.query.direction) {
-      query.direction = req.query.direction;
-    }
-    if (req.query.search) {
-      const searchStr = String(req.query.search).trim();
-      query.$or = [
-        { eventId: { $regex: searchStr, $options: 'i' } },
-        { idempotencyKey: { $regex: searchStr, $options: 'i' } },
-        { correlationId: { $regex: searchStr, $options: 'i' } },
-      ];
+    if (typeof body.amount !== 'number' || body.amount <= 0) {
+      res.status(400).json({ status: 'error', message: 'amount must be a positive number' });
+      return;
     }
 
-    const [entries, totalCount] = await Promise.all([
-      Ledger.find(query).sort({ timestamp: -1 }).skip(skip).limit(limit).lean(),
-      Ledger.countDocuments(query),
-    ]);
-
-    res.json({
-      success: true,
-      entries,
-      pagination: {
-        page,
-        limit,
-        totalCount,
-        totalPages: Math.ceil(totalCount / limit),
-      },
-      correlationId: req.correlationId,
+    const result = await LedgerService.processTransaction({
+      tenantId: req.tenantId,
+      tenantDb: req.tenantDb,
+      idempotencyKey,
+      serviceCategory: body.serviceCategory ?? 'api_gateway',
+      amount: body.amount,
+      unitsConsumed: body.unitsConsumed ?? 1,
+      unitType: body.unitType ?? 'requests',
+      signature: String(res.locals.signature ?? 'UNSIGNED'),
+      signedTimestamp: Number(res.locals.signedTimestamp ?? Date.now()),
+      correlationId: req.correlationId ?? `corr_${randomUUID().slice(0, 8)}`,
+      metadata: body.metadata,
+      simulateFailure: Boolean(body.simulateFailure),
     });
+
+    await AnalyticsService.invalidateTenantCache(req.tenantId);
+
+    res.status(result.isIdempotentReplay ? 200 : 201).json(result);
+  } catch (error: unknown) {
+    next(error);
   }
+};
 
-  /**
-   * Returns current wallet state
-   */
-  static async getWallet(req: Request, res: Response): Promise<void> {
-    const tenantId = req.tenantId!;
-    const tenantDb = req.tenantDb!;
-    const Wallet = getWalletModel(tenantDb);
-
-    let wallet = await Wallet.findOne({ tenantId });
-    if (!wallet) {
-      wallet = await Wallet.create({
-        tenantId,
-        balance: 1000.0,
-        allocatedQuota: 5000.0,
-        totalExpenditure: 0.0,
-      });
+export const topupTenantWallet = async (
+  req: TenantRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    if (!req.tenantId || !req.tenantDb) {
+      res.status(401).json({ status: 'error', message: 'Missing tenant context' });
+      return;
     }
 
-    res.json({
-      success: true,
-      wallet,
-      correlationId: req.correlationId,
-    });
+    const { amount } = req.body as { amount?: number };
+    if (typeof amount !== 'number' || amount <= 0) {
+      res.status(400).json({ status: 'error', message: 'amount must be a positive number' });
+      return;
+    }
+
+    const wallet = await LedgerService.topupWallet(
+      req.tenantId,
+      req.tenantDb,
+      amount,
+      req.correlationId ?? `corr_${randomUUID().slice(0, 8)}`,
+    );
+
+    await AnalyticsService.invalidateTenantCache(req.tenantId);
+
+    res.json({ status: 'success', wallet });
+  } catch (error: unknown) {
+    next(error);
   }
+};
 
-  /**
-   * Top up tenant credits
-   */
-  static async topup(req: Request, res: Response): Promise<void> {
-    const tenantId = req.tenantId!;
-    const tenantDb = req.tenantDb!;
-    const amount = Number(req.body.amount) || 100;
-    const correlationId = req.correlationId || uuidv4();
+export const getDashboardMetrics = async (
+  req: TenantRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    if (!req.tenantId || !req.tenantDb) {
+      res.status(401).json({ status: 'error', message: 'Missing tenant context' });
+      return;
+    }
 
-    const wallet = await LedgerService.topupWallet(tenantId, tenantDb, amount, correlationId);
+    const rawRange = String(req.query.range ?? '30d');
+    const range: AnalyticsRange =
+      rawRange === '7d' || rawRange === '30d' || rawRange === 'ytd' || rawRange === 'all'
+        ? rawRange
+        : '30d';
 
-    res.json({
-      success: true,
-      message: `Successfully credited $${amount.toFixed(2)} to tenant wallet.`,
-      wallet,
-      correlationId,
-    });
+    const summary = await AnalyticsService.getFullDashboardMetrics(
+      req.tenantId,
+      req.tenantDb,
+      range,
+    );
+
+    res.json({ status: 'success', tenantId: req.tenantId, ...summary });
+  } catch (error: unknown) {
+    next(error);
   }
-}
+};
+
+export const getBenchmarkStats = async (
+  req: TenantRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    if (!req.tenantId || !req.tenantDb) {
+      res.status(401).json({ status: 'error', message: 'Missing tenant context' });
+      return;
+    }
+
+    const benchmark = await AnalyticsService.runPerformanceBenchmark(
+      req.tenantId,
+      req.tenantDb,
+    );
+
+    res.json({ status: 'success', tenantId: req.tenantId, benchmark });
+  } catch (error: unknown) {
+    next(error);
+  }
+};
