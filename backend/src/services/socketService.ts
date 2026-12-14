@@ -1,42 +1,33 @@
-import { Server as SocketIOServer } from 'socket.io';
+import { Server as HttpServer } from 'node:http';
+import { Server as SocketIOServer, Socket } from 'socket.io';
 import { logger } from '../utils/logger.js';
 
-let ioInstance: SocketIOServer | null = null;
-
 export class SocketService {
-  static init(io: SocketIOServer): void {
-    ioInstance = io;
+  private static io: SocketIOServer | null = null;
 
-    io.on('connection', (socket) => {
-      logger.info('WebSocket client connected:', { socketId: socket.id });
-
-      // Join tenant room
-      socket.on('join_tenant', (tenantId: string) => {
-        if (tenantId && typeof tenantId === 'string') {
-          const room = `tenant:${tenantId.toLowerCase()}`;
-          socket.join(room);
-          logger.info(`Socket [${socket.id}] joined room [${room}]`);
-          socket.emit('joined_room', { room, timestamp: Date.now() });
-        }
-      });
-
-      socket.on('disconnect', () => {
-        logger.info('WebSocket client disconnected:', { socketId: socket.id });
-      });
+  static initialize(httpServer: HttpServer): SocketIOServer {
+    this.io = new SocketIOServer(httpServer, {
+      cors: {
+        origin: '*',
+        methods: ['GET', 'POST'],
+      },
     });
+
+    this.io.on('connection', (socket: Socket) => {
+      const tenantId = socket.handshake.query.tenantId;
+      if (typeof tenantId === 'string' && tenantId.trim()) {
+        const room = `tenant:${tenantId.trim().toLowerCase()}`;
+        void socket.join(room);
+        logger.info(`WebSocket client subscribed to room [${room}]`, { socketId: socket.id });
+      }
+    });
+
+    return this.io;
   }
 
-  static getIO(): SocketIOServer | null {
-    return ioInstance;
-  }
-
-  /**
-   * Broadcasts a committed ledger transaction to all connected clients in the tenant's room
-   */
-  static emitLedgerEvent(tenantId: string, eventName: string, payload: unknown): void {
-    if (!ioInstance) return;
-    const room = `tenant:${tenantId.toLowerCase()}`;
-    ioInstance.to(room).emit(eventName, payload);
-    logger.debug(`Broadcasted [${eventName}] to [${room}]`);
+  static emitLedgerEvent(tenantId: string, event: string, payload: Record<string, unknown>): void {
+    if (!this.io) return;
+    const room = `tenant:${tenantId.trim().toLowerCase()}`;
+    this.io.to(room).emit(event, payload);
   }
 }
