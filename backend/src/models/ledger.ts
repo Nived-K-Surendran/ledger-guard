@@ -1,9 +1,26 @@
-import mongoose, { Schema, Document, Model } from 'mongoose';
+import mongoose, { Schema, Document, Model, Connection } from 'mongoose';
 
-export type ServiceCategory = 'compute' | 'storage' | 'api_gateway' | 'vector_search' | 'inference';
-export type EventType = 'usage_charge' | 'credit_topup' | 'quota_adjustment' | 'refund';
+export type ServiceCategory =
+  | 'compute'
+  | 'storage'
+  | 'api_gateway'
+  | 'vector_search'
+  | 'inference';
+
+export type EventType =
+  | 'usage_charge'
+  | 'credit_topup'
+  | 'quota_adjustment'
+  | 'refund';
+
 export type Direction = 'debit' | 'credit';
-export type UnitType = 'requests' | 'gb_hours' | 'token_units' | 'compute_core_hours';
+
+export type UnitType =
+  | 'requests'
+  | 'gb_hours'
+  | 'token_units'
+  | 'compute_core_hours';
+
 export type TransactionStatus = 'committed' | 'rolled_back' | 'pending';
 
 export interface ILedgerEntry extends Document {
@@ -28,36 +45,32 @@ export interface ILedgerEntry extends Document {
   updatedAt: Date;
 }
 
-const LedgerSchema: Schema<ILedgerEntry> = new Schema(
+const LedgerSchema = new Schema<ILedgerEntry>(
   {
     eventId: {
       type: String,
       required: true,
       unique: true,
-      index: true,
     },
     idempotencyKey: {
       type: String,
       required: true,
       unique: true,
-      index: true,
     },
     tenantId: {
       type: String,
       required: true,
-      index: true,
+      trim: true,
     },
     serviceCategory: {
       type: String,
       enum: ['compute', 'storage', 'api_gateway', 'vector_search', 'inference'],
       required: true,
-      index: true,
     },
     eventType: {
       type: String,
       enum: ['usage_charge', 'credit_topup', 'quota_adjustment', 'refund'],
       required: true,
-      index: true,
     },
     direction: {
       type: String,
@@ -91,7 +104,6 @@ const LedgerSchema: Schema<ILedgerEntry> = new Schema(
       type: String,
       enum: ['committed', 'rolled_back', 'pending'],
       default: 'committed',
-      index: true,
     },
     signature: {
       type: String,
@@ -104,7 +116,6 @@ const LedgerSchema: Schema<ILedgerEntry> = new Schema(
     correlationId: {
       type: String,
       required: true,
-      index: true,
     },
     metadata: {
       type: Schema.Types.Mixed,
@@ -113,19 +124,18 @@ const LedgerSchema: Schema<ILedgerEntry> = new Schema(
     timestamp: {
       type: Date,
       default: Date.now,
-      index: true,
     },
   },
   {
     timestamps: true,
-  }
+  },
 );
 
-// High-performance compound indexes for <5ms query execution
 LedgerSchema.index({ tenantId: 1, timestamp: -1, eventType: 1 });
 LedgerSchema.index({ serviceCategory: 1, timestamp: -1 });
+LedgerSchema.index({ correlationId: 1 });
 
-export function getLedgerModel(conn: mongoose.Connection): Model<ILedgerEntry> {
+export function getLedgerModel(conn: Connection): Model<ILedgerEntry> {
   if (conn.models['Ledger']) {
     return conn.models['Ledger'] as Model<ILedgerEntry>;
   }
