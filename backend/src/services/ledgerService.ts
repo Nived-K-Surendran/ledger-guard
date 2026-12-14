@@ -1,6 +1,13 @@
 import { Connection, ClientSession } from 'mongoose';
 import { v4 as uuidv4 } from 'uuid';
-import { getLedgerModel, ILedgerEntry, ServiceCategory, Direction, UnitType, EventType } from '../models/ledger.js';
+import {
+  getLedgerModel,
+  ILedgerEntry,
+  ServiceCategory,
+  Direction,
+  UnitType,
+  EventType,
+} from '../models/ledger.js';
 import { getWalletModel, IWallet } from '../models/wallet.js';
 import { RedisLockService } from './redisLock.js';
 import { SocketService } from './socketService.js';
@@ -21,7 +28,7 @@ export interface ChargeRequestParams {
   signedTimestamp: number;
   correlationId: string;
   metadata?: Record<string, unknown>;
-  simulateFailure?: boolean; // For testing mid-flight failure injection
+  simulateFailure?: boolean;
 }
 
 export interface ChargeResult {
@@ -32,11 +39,21 @@ export interface ChargeResult {
   message: string;
 }
 
+interface HttpStatusError extends Error {
+  statusCode?: number;
+}
+
+function createHttpError(message: string, statusCode: number): HttpStatusError {
+  const err: HttpStatusError = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
+function getErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : 'Unknown error';
+}
+
 export class LedgerService {
-  /**
-   * Processes a billing charge or credit with complete ACID multi-document transaction isolation,
-   * Redis distributed locking, and strict idempotency verification.
-   */
   static async processTransaction(params: ChargeRequestParams): Promise<ChargeResult> {
     const {
       tenantId,
@@ -58,7 +75,6 @@ export class LedgerService {
     const Ledger = getLedgerModel(tenantDb);
     const Wallet = getWalletModel(tenantDb);
 
-    // 1. First-tier Fast Idempotency Check in DB & Redis
     const existingEntry = await Ledger.findOne({ idempotencyKey }).lean();
     if (existingEntry) {
       logger.info('Idempotency match found in database. Returning existing committed transaction.', {
@@ -71,33 +87,33 @@ export class LedgerService {
       return {
         success: true,
         isIdempotentReplay: true,
-        ledgerEntry: (existingEntry as unknown) as ILedgerEntry,
+        ledgerEntry: existingEntry as unknown as ILedgerEntry,
         currentBalance: currentWallet ? currentWallet.balance : 0,
         message: 'Idempotent request detected. Previous transaction returned without modification.',
       };
     }
 
-    // 2. Acquire Redis Distributed Lock on the tenant's wallet resource
     const lockResource = `tenant:${tenantId}:wallet`;
     const lockHandle = await RedisLockService.acquireLock(lockResource, 7000);
 
     if (!lockHandle) {
-      logger.warn('Concurrent write conflict: Unable to acquire wallet lock.', { tenantId, lockResource });
-      const conflictError = new Error('Concurrent billing transaction in progress for this tenant. Please retry.');
-      (conflictError as unknown as { statusCode: number }).statusCode = 409;
-      throw conflictError;
+      logger.warn('Concurrent write conflict: Unable to acquire wallet lock.', {
+        tenantId,
+        lockResource,
+      });
+      throw createHttpError(
+        'Concurrent billing transaction in progress for this tenant. Please retry.',
+        409,
+      );
     }
 
     let session: ClientSession | null = null;
 
     try {
-      // 3. Initiate MongoDB Client Session for ACID Transaction
       session = await tenantDb.startSession();
-
       let transactionResult: ChargeResult | null = null;
 
       await session.withTransaction(async () => {
-        // Double-check idempotency inside the ACID transaction snapshot
         const inTxExisting = await Ledger.findOne({ idempotencyKey }).session(session);
         if (inTxExisting) {
           const w = await Wallet.findOne({ tenantId }).session(session);
@@ -111,13 +127,12 @@ export class LedgerService {
           return;
         }
 
-        // Fetch or initialize Wallet inside session
         let wallet: IWallet | null = await Wallet.findOne({ tenantId }).session(session);
         if (!wallet) {
           logger.info(`Initializing new wallet for tenant: ${tenantId}`);
           wallet = new Wallet({
             tenantId,
-            balance: 1000.0, // Default initial budget
+            balance: 1000.0,
             allocatedQuota: 5000.0,
             totalExpenditure: 0.0,
             version: 0,
@@ -126,16 +141,14 @@ export class LedgerService {
         }
 
         const previousBalance = wallet.balance;
-
-        // Perform balance calculation
         let newBalance = previousBalance;
+
         if (direction === 'debit') {
           if (wallet.balance < amount) {
-            const insufficientErr = new Error(
-              `Insufficient funds: Required $${amount.toFixed(2)}, Available balance $${wallet.balance.toFixed(2)}`
+            throw createHttpError(
+              `Insufficient funds: Required $${amount.toFixed(2)}, Available balance $${wallet.balance.toFixed(2)}`,
+              400,
             );
-            (insufficientErr as unknown as { statusCode: number }).statusCode = 400;
-            throw insufficientErr;
           }
           newBalance = Number((previousBalance - amount).toFixed(4));
           wallet.balance = newBalance;
@@ -148,10 +161,10 @@ export class LedgerService {
         wallet.version += 1;
         await wallet.save({ session });
 
-        // Simulate Mid-Flight Failure Injection if requested (demonstrates automatic rollback)
         if (simulateFailure) {
-          logger.warn('SIMULATING MID-FLIGHT TRANSACTION FAILURE (Network Timeout / Worker Crash). Aborting Transaction...');
-          // Notify connected frontend about the simulated rollback event
+          logger.warn(
+            'SIMULATING MID-FLIGHT TRANSACTION FAILURE (Network Timeout / Worker Crash). Aborting Transaction...',
+          );
           SocketService.emitLedgerEvent(tenantId, 'ledger:rollback', {
             idempotencyKey,
             correlationId,
@@ -160,12 +173,12 @@ export class LedgerService {
             timestamp: new Date().toISOString(),
           });
 
-          const simError = new Error('SIMULATED_TRANSACTION_FAILURE: Database aborted transaction. State rolled back cleanly.');
-          (simError as unknown as { statusCode: number }).statusCode = 500;
-          throw simError;
+          throw createHttpError(
+            'SIMULATED_TRANSACTION_FAILURE: Database aborted transaction. State rolled back cleanly.',
+            500,
+          );
         }
 
-        // Generate unique immutable ledger entry
         const eventId = `evt_${uuidv4().replace(/-/g, '')}`;
         const newEntry = new Ledger({
           eventId,
@@ -199,20 +212,24 @@ export class LedgerService {
       });
 
       if (!transactionResult) {
-        throw new Error('Transaction execution produced empty outcome.');
+        throw createHttpError('Transaction execution produced empty outcome.', 500);
       }
 
       const finalResult: ChargeResult = transactionResult;
 
-      // 4. Invalidate Redis Analytics Cache for this tenant
       try {
         const redis = getRedisClient();
-        await redis.del(`analytics:${tenantId}:metrics`, `analytics:${tenantId}:spend`, `analytics:${tenantId}:categories`);
+        await redis.del(
+          `analytics:${tenantId}:metrics`,
+          `analytics:${tenantId}:spend`,
+          `analytics:${tenantId}:categories`,
+        );
       } catch (cacheErr) {
-        logger.debug('Redis cache invalidation skipped/failed:', { cacheErr });
+        logger.debug('Redis cache invalidation skipped/failed:', {
+          error: getErrorMessage(cacheErr),
+        });
       }
 
-      // 5. Emit real-time WebSocket update to connected tenant clients
       SocketService.emitLedgerEvent(tenantId, 'ledger:updated', {
         type: 'TRANSACTION_COMMITTED',
         ledgerEntry: finalResult.ledgerEntry,
@@ -221,73 +238,117 @@ export class LedgerService {
       });
 
       return finalResult;
-    } catch (error) {
+    } catch (error: unknown) {
       logger.error('Transaction failed and automatically rolled back by ACID boundary:', {
         tenantId,
         idempotencyKey,
-        error: (error as Error).message,
+        error: getErrorMessage(error),
       });
       throw error;
     } finally {
       if (session) {
         await session.endSession();
       }
-      // Release distributed lock
       await RedisLockService.releaseLock(lockHandle);
     }
   }
 
-  /**
-   * Top up wallet credit
-   */
-  static async topupWallet(tenantId: string, tenantDb: Connection, amount: number, correlationId: string): Promise<IWallet> {
-    const Wallet = getWalletModel(tenantDb);
-    const Ledger = getLedgerModel(tenantDb);
+  static async topupWallet(
+    tenantId: string,
+    tenantDb: Connection,
+    amount: number,
+    correlationId: string,
+  ): Promise<IWallet> {
+    const lockResource = `tenant:${tenantId}:wallet`;
+    const lockHandle = await RedisLockService.acquireLock(lockResource, 7000);
 
-    let wallet = await Wallet.findOne({ tenantId });
-    if (!wallet) {
-      wallet = new Wallet({
-        tenantId,
-        balance: 1000.0,
-        allocatedQuota: 5000.0,
-        totalExpenditure: 0.0,
-        version: 0,
-      });
+    if (!lockHandle) {
+      throw createHttpError(
+        'Concurrent wallet update in progress for this tenant. Please retry.',
+        409,
+      );
     }
 
-    const prev = wallet.balance;
-    wallet.balance += amount;
-    wallet.version += 1;
-    await wallet.save();
+    const Wallet = getWalletModel(tenantDb);
+    const Ledger = getLedgerModel(tenantDb);
+    let session: ClientSession | null = null;
 
-    const entry = new Ledger({
-      eventId: `evt_${uuidv4().replace(/-/g, '')}`,
-      idempotencyKey: `topup_${uuidv4()}`,
-      tenantId,
-      serviceCategory: 'api_gateway',
-      eventType: 'credit_topup',
-      direction: 'credit',
-      amount,
-      unitsConsumed: 1,
-      unitType: 'requests',
-      previousBalance: prev,
-      newBalance: wallet.balance,
-      status: 'committed',
-      signature: 'SYSTEM_INTERNAL_TOPUP',
-      signedTimestamp: Date.now(),
-      correlationId,
-      metadata: { note: 'Manual credit top-up' },
-      timestamp: new Date(),
-    });
+    try {
+      session = await tenantDb.startSession();
+      let updatedWallet: IWallet | null = null;
 
-    await entry.save();
+      await session.withTransaction(async () => {
+        let wallet = await Wallet.findOne({ tenantId }).session(session);
+        if (!wallet) {
+          wallet = new Wallet({
+            tenantId,
+            balance: 1000.0,
+            allocatedQuota: 5000.0,
+            totalExpenditure: 0.0,
+            version: 0,
+          });
+        }
 
-    SocketService.emitLedgerEvent(tenantId, 'wallet:updated', {
-      tenantId,
-      balance: wallet.balance,
-      allocatedQuota: wallet.allocatedQuota,
-    });
+        const prev = wallet.balance;
+        wallet.balance = Number((prev + amount).toFixed(4));
+        wallet.version += 1;
+        await wallet.save({ session });
 
-    return wallet;
+        const entry = new Ledger({
+          eventId: `evt_${uuidv4().replace(/-/g, '')}`,
+          idempotencyKey: `topup_${uuidv4()}`,
+          tenantId,
+          serviceCategory: 'api_gateway',
+          eventType: 'credit_topup',
+          direction: 'credit',
+          amount,
+          unitsConsumed: 1,
+          unitType: 'requests',
+          previousBalance: prev,
+          newBalance: wallet.balance,
+          status: 'committed',
+          signature: 'SYSTEM_INTERNAL_TOPUP',
+          signedTimestamp: Date.now(),
+          correlationId,
+          metadata: { note: 'Manual credit top-up' },
+          timestamp: new Date(),
+        });
+
+        await entry.save({ session });
+        updatedWallet = wallet;
+      });
+
+      if (!updatedWallet) {
+        throw createHttpError('Wallet top-up did not complete.', 500);
+      }
+
+      const finalWallet: IWallet = updatedWallet;
+
+      try {
+        const redis = getRedisClient();
+        await redis.del(
+          `analytics:${tenantId}:metrics`,
+          `analytics:${tenantId}:spend`,
+          `analytics:${tenantId}:categories`,
+        );
+      } catch (cacheErr) {
+        logger.debug('Redis cache invalidation skipped/failed:', {
+          error: getErrorMessage(cacheErr),
+        });
+      }
+
+      SocketService.emitLedgerEvent(tenantId, 'wallet:updated', {
+        tenantId,
+        balance: finalWallet.balance,
+        allocatedQuota: finalWallet.allocatedQuota,
+      });
+
+      return finalWallet;
+    } finally {
+      if (session) {
+        await session.endSession();
+      }
+      await RedisLockService.releaseLock(lockHandle);
+    }
   }
 }
