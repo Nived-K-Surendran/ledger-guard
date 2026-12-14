@@ -7,49 +7,62 @@ interface MemoryCacheEntry {
   expiresAt: number | null;
 }
 
-/**
- * High-performance In-Memory Redis fallback for local testing & environments
- * where a dedicated external Redis cluster is not active.
- */
 class InMemoryRedisFallback {
   private store = new Map<string, MemoryCacheEntry>();
-  public isFallback = true;
-  public status = 'ready';
+  public readonly isFallback = true;
+  public status: 'ready' | 'end' = 'ready';
+
+  private isExpired(entry: MemoryCacheEntry): boolean {
+    return entry.expiresAt !== null && Date.now() > entry.expiresAt;
+  }
 
   async get(key: string): Promise<string | null> {
     const entry = this.store.get(key);
     if (!entry) return null;
-    if (entry.expiresAt !== null && Date.now() > entry.expiresAt) {
+    if (this.isExpired(entry)) {
       this.store.delete(key);
       return null;
     }
     return entry.value;
   }
 
-  async set(key: string, value: string, ...args: (string | number)[]): Promise<'OK' | null> {
+  async set(key: string, value: string, ...args: Array<string | number>): Promise<'OK' | null> {
     let expiresAt: number | null = null;
     let nx = false;
+    let xx = false;
 
-    for (let i = 0; i < args.length; i++) {
-      const arg = String(args[i]).toUpperCase();
-      if (arg === 'EX') {
+    let i = 0;
+    while (i < args.length) {
+      const flag = String(args[i]).toUpperCase();
+      if (flag === 'EX' && i + 1 < args.length) {
         const seconds = Number(args[i + 1]);
-        if (!isNaN(seconds)) expiresAt = Date.now() + seconds * 1000;
-        i++;
-      } else if (arg === 'PX') {
+        if (!Number.isNaN(seconds) && seconds > 0) {
+          expiresAt = Date.now() + seconds * 1000;
+        }
+        i += 2;
+      } else if (flag === 'PX' && i + 1 < args.length) {
         const ms = Number(args[i + 1]);
-        if (!isNaN(ms)) expiresAt = Date.now() + ms;
-        i++;
-      } else if (arg === 'NX') {
+        if (!Number.isNaN(ms) && ms > 0) {
+          expiresAt = Date.now() + ms;
+        }
+        i += 2;
+      } else if (flag === 'NX') {
         nx = true;
+        i += 1;
+      } else if (flag === 'XX') {
+        xx = true;
+        i += 1;
+      } else {
+        i += 1;
       }
     }
 
-    if (nx) {
-      const existing = await this.get(key);
-      if (existing !== null) {
-        return null; // Key already exists, NX condition failed
-      }
+    const existing = await this.get(key);
+    if (nx && existing !== null) {
+      return null;
+    }
+    if (xx && existing === null) {
+      return null;
     }
 
     this.store.set(key, { value, expiresAt });
@@ -57,23 +70,26 @@ class InMemoryRedisFallback {
   }
 
   async setnx(key: string, value: string): Promise<number> {
-    const existing = await this.get(key);
-    if (existing !== null) return 0;
-    this.store.set(key, { value, expiresAt: null });
-    return 1;
+    const res = await this.set(key, value, 'NX');
+    return res === 'OK' ? 1 : 0;
   }
 
   async del(...keys: string[]): Promise<number> {
     let count = 0;
     for (const key of keys) {
-      if (this.store.delete(key)) count++;
+      if (this.store.delete(key)) {
+        count++;
+      }
     }
     return count;
   }
 
   async expire(key: string, seconds: number): Promise<number> {
     const entry = this.store.get(key);
-    if (!entry) return 0;
+    if (!entry || this.isExpired(entry)) {
+      this.store.delete(key);
+      return 0;
+    }
     entry.expiresAt = Date.now() + seconds * 1000;
     return 1;
   }
@@ -81,17 +97,23 @@ class InMemoryRedisFallback {
   async ttl(key: string): Promise<number> {
     const entry = this.store.get(key);
     if (!entry) return -2;
+    if (this.isExpired(entry)) {
+      this.store.delete(key);
+      return -2;
+    }
     if (entry.expiresAt === null) return -1;
     const remaining = Math.ceil((entry.expiresAt - Date.now()) / 1000);
     return remaining > 0 ? remaining : -2;
   }
 
-  async eval(script: string, _numKeys: number, ...keysAndArgs: string[]): Promise<unknown> {
-    // Redlock release script simulation
-    const normalizedScript = script.replace(/\s+/g, ' ');
-    if (normalizedScript.includes('redis.call("get", KEYS[1]) == ARGV[1]') ||
-        normalizedScript.includes('redis.call("get",KEYS[1])==ARGV[1]') ||
-        normalizedScript.includes("redis.call('get', KEYS[1]) == ARGV[1]")) {
+  async eval(script: string, _numKeys: number, ...keysAndArgs: string[]): Promise<number> {
+    const normalized = script.replace(/\s+/g, ' ');
+    const checksOwner =
+      normalized.includes('redis.call("get", KEYS[1]) == ARGV[1]') ||
+      normalized.includes('redis.call("get",KEYS[1])==ARGV[1]') ||
+      normalized.includes("redis.call('get', KEYS[1]) == ARGV[1]");
+
+    if (checksOwner) {
       const key = keysAndArgs[0];
       const expectedVal = keysAndArgs[1];
       if (!key) return 0;
@@ -112,54 +134,63 @@ class InMemoryRedisFallback {
 
   async quit(): Promise<void> {
     this.store.clear();
+    this.status = 'end';
   }
 }
 
 export type RedisLike = Redis | InMemoryRedisFallback;
 
-let redisClient: RedisLike;
+const inMemoryFallback = new InMemoryRedisFallback();
 
-function createClient(): RedisLike {
+function createRedisClient(): RedisLike {
+  if (!config.redisUrl) {
+    logger.warn('No REDIS_URL configured; using in-memory Redis fallback.');
+    return inMemoryFallback;
+  }
+
   try {
     const client = new Redis(config.redisUrl, {
       maxRetriesPerRequest: 1,
       connectTimeout: 1500,
-      retryStrategy(times) {
+      retryStrategy(times: number): number | null {
         if (times > 2) {
-          logger.warn('Redis connection failed; switching to resilient in-memory Redis fallback.');
-          return null; // Stop retrying and fallback
+          logger.warn(
+            'Redis connection failed; switching to resilient in-memory Redis fallback.',
+          );
+          return null;
         }
         return Math.min(times * 100, 500);
       },
-      lazyConnect: false,
     });
 
-    client.on('error', (err) => {
-      // Don't crash process if Redis is down
+    client.on('error', (err: Error) => {
       logger.debug('Redis client notice:', { error: err.message });
     });
 
     client.on('connect', () => {
-      logger.info('Connected to external Redis cluster at ' + config.redisUrl);
+      logger.info(`Connected to external Redis cluster at ${config.redisUrl}`);
     });
 
     return client;
   } catch (error) {
     logger.warn('Redis initialization error, falling back to memory store:', { error });
-    return new InMemoryRedisFallback();
-  }
-}
-
-redisClient = createClient();
-
-// If external Redis goes down, provide fallback transparently
-export function getRedisClient(): RedisLike {
-  if (redisClient.status === 'end' || redisClient.status === 'reconnecting') {
-    // If not ready, return fallback
     return inMemoryFallback;
   }
-  return redisClient;
 }
 
-export const inMemoryFallback = new InMemoryRedisFallback();
-export { redisClient };
+const redisClient: RedisLike = createRedisClient();
+
+export function getRedisClient(): RedisLike {
+  if (redisClient === inMemoryFallback) {
+    return inMemoryFallback;
+  }
+
+  const status = redisClient.status;
+  if (status === 'ready') {
+    return redisClient;
+  }
+
+  return inMemoryFallback;
+}
+
+export { inMemoryFallback, redisClient };
