@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import pkg from 'express';
+import { Request, Response, NextFunction } from 'express';
 
 const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
   modulusLength: 2048,
@@ -7,45 +7,55 @@ const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
   privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
 });
 
-export const getServerPublicKey = (): string => publicKey;
+const MAX_DRIFT_MS = 5 * 60 * 1000;
 
-export const signPayload = (payload: string): string => {
+export function getServerPublicKey(): string {
+  return publicKey;
+}
+
+export function signBillingPayload(timestamp: number, body: unknown): string {
   const signer = crypto.createSign('RSA-SHA256');
-  signer.update(payload);
+  signer.update(`${timestamp}.${JSON.stringify(body)}`);
   signer.end();
   return signer.sign(privateKey, 'base64');
-};
+}
 
-export const verifyRsaSignature = (
-  req: pkg.Request,
-  res: pkg.Response,
-  next: pkg.NextFunction,
-): void => {
+export const verifyRsaSignature = (req: Request, res: Response, next: NextFunction): void => {
   const signature = req.header('x-signature');
-  const timestamp = req.header('x-timestamp');
+  const rawTimestamp = req.header('x-timestamp');
 
-  if (!signature || !timestamp) {
+  if (!signature || !rawTimestamp) {
     res.locals.signatureVerified = false;
+    res.locals.signature = 'UNSIGNED_DEV_MODE';
+    res.locals.signedTimestamp = Date.now();
     next();
     return;
   }
 
-  const ageMs = Math.abs(Date.now() - Number(timestamp));
-  if (Number.isNaN(ageMs) || ageMs > 5 * 60 * 1000) {
-    res.status(401).json({ error: 'Replay attack blocked: expired or invalid x-timestamp' });
+  const signedTimestamp = Number(rawTimestamp);
+  if (Number.isNaN(signedTimestamp) || Math.abs(Date.now() - signedTimestamp) > MAX_DRIFT_MS) {
+    res.status(401).json({
+      status: 'error',
+      message: 'Replay attack protection: x-timestamp missing or outside 5-minute window',
+    });
     return;
   }
 
   const verifier = crypto.createVerify('RSA-SHA256');
-  verifier.update(`${timestamp}.${JSON.stringify(req.body)}`);
+  verifier.update(`${signedTimestamp}.${JSON.stringify(req.body)}`);
   verifier.end();
 
-  const isValid = verifier.verify(publicKey, signature, 'base64');
-  if (!isValid) {
-    res.status(401).json({ error: 'Invalid RSA-256 payload signature' });
+  const valid = verifier.verify(publicKey, signature, 'base64');
+  if (!valid) {
+    res.status(401).json({
+      status: 'error',
+      message: 'RSA-256 signature verification failed: payload tampered or invalid key',
+    });
     return;
   }
 
   res.locals.signatureVerified = true;
+  res.locals.signature = signature;
+  res.locals.signedTimestamp = signedTimestamp;
   next();
 };
